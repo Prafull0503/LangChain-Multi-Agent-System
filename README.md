@@ -4,6 +4,30 @@ Fieldnotes turns a research topic into a report with source links and a separate
 
 Use the **Streamlit app** to inspect the sources and download a Markdown report, or run the **Python pipeline** to work with each stage’s output in code.
 
+## Architecture and workflow
+
+```mermaid
+flowchart TD
+    Topic["Research topic · Streamlit or Python"] --> Search["1. Search agent"]
+    Search -->|Search query| Tavily["web_search · Tavily"]
+    Tavily --> Sources["Up to 5 titles, URLs and snippets"]
+    Sources --> Reader["2. Reader agent"]
+    Reader -->|One selected URL| Scraper["scrape_url · Article extraction"]
+    Scraper --> Evidence["Article text or reader summary"]
+    Sources -->|All search results| Writer["3. Writer chain"]
+    Evidence --> Writer
+    Writer --> Report["Research report"]
+    Report --> Critic["4. Critic chain"]
+    Critic --> Feedback["Score and feedback"]
+    Report --> Output["Report and feedback"]
+    Feedback --> Output
+
+    classDef stage fill:#14594b,stroke:#0c4036,color:#fff
+    class Search,Reader,Writer,Critic stage
+```
+
+The writer uses both the full search list and a closer reading of one article. The critic reviews the draft once and returns feedback separately, leaving the original report unchanged.
+
 ## Quick start
 
 ### 1. Install the dependencies
