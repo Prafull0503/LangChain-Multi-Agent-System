@@ -2,6 +2,7 @@ from langchain.tools import tool
 import requests
 from dotenv import load_dotenv
 import os
+from urllib.parse import urlsplit
 from rich import print
 from tavily import TavilyClient
 from bs4 import BeautifulSoup
@@ -13,7 +14,7 @@ load_dotenv()
 
 tavily = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
 
-@tool
+@tool(return_direct=True)
 def web_search(query: str) -> str:
     """Search the web for recent and reliable information on a topic. Returns Titles, URLs and Content"""
 
@@ -21,12 +22,20 @@ def web_search(query: str) -> str:
 
     out = []
 
-    for r in results['results']:
+    for r in results["results"]:
+        url = r["url"]
+        source = (urlsplit(url).hostname or url).removeprefix("www.")
+        title = " ".join(r["title"].split())
+        snippet = " ".join(r["content"].split())
+        if len(snippet) > 300:
+            snippet = snippet[:300].rsplit(" ", 1)[0] + "…"
         out.append(
-            f"Title: {r['title']}\nURL: {r['url']}\nSnippet: {r['content'][:300]}\n"
+            f"{len(out) + 1}. **{title}**\n"
+            f"   - **URL**: [{source}]({url})\n"
+            f"   - **Snippet**: {snippet}"
         )
 
-    return "\n----\n".join(out) 
+    return "\n\n".join(out)
 
 @tool   
 def scrape_url(url: str) -> str:
