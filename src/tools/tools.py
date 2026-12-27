@@ -1,43 +1,73 @@
-from langchain.tools import tool
-import requests
-from dotenv import load_dotenv
 import os
-from urllib.parse import urlsplit
-from rich import print
-from tavily import TavilyClient
-from bs4 import BeautifulSoup
-from readability import Document
-import trafilatura
 import re
+from urllib.parse import urlsplit
+
+import requests
+import trafilatura
+from bs4 import BeautifulSoup
+from dotenv import load_dotenv
+from langchain.tools import tool
+from readability import Document
+from tavily import TavilyClient
 
 load_dotenv()
 
 tavily = TavilyClient(api_key=os.getenv("TAVILY_API_KEY"))
+MAX_RESULTS = 5
+MIN_ARTICLE_CHARS = 200
 
-@tool(return_direct=True)
-def web_search(query: str) -> str:
-    """Search the web for recent and reliable information on a topic. Returns Titles, URLs and Content"""
 
-    results = tavily.search(query=query, max_results=5)
+def _source_url(value):
+    """Keep the first spelling of a URL, ignoring fragments and default ports for deduplication."""
+    if not isinstance(value, str) or re.search(r"[\s\\\x00-\x1f]", value):
+        return None
+    try:
+        parts = urlsplit(value)
+        if (parts.scheme not in ("http", "https") or not parts.hostname
+                or parts.username is not None or parts.port == 0):
+            return None
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return None
+    key = (parts.scheme, parts.hostname, port, parts.path or "/", parts.query)
+    return key, parts._replace(fragment="").geturl()
 
-    out = []
 
-    for r in results["results"]:
-        url = r["url"]
-        source = (urlsplit(url).hostname or url).removeprefix("www.")
-        title = " ".join(r["title"].split())
-        snippet = " ".join(r["content"].split())
+@tool(return_direct=True, response_format="content_and_artifact")
+def web_search(query: str) -> tuple[str, dict]:
+    """Search the web for recent and reliable information. Return titles, URLs and snippets."""
+    results = tavily.search(query=query, max_results=MAX_RESULTS)
+    out, sources = [], []
+    skipped = {"invalid": 0, "duplicate": 0}
+    seen = set()
+    for result in (results.get("results") or [])[:MAX_RESULTS]:
+        parsed = _source_url(result.get("url")) if isinstance(result, dict) else None
+        if not parsed or parsed[0] in seen:
+            skipped["duplicate" if parsed else "invalid"] += 1
+            continue
+        key, url = parsed
+        seen.add(key)
+        source = urlsplit(url).hostname.removeprefix("www.")
+        title = " ".join(str(result.get("title") or source).split())
+        snippet = " ".join(str(result.get("content") or "").split())
         if len(snippet) > 300:
             snippet = snippet[:300].rsplit(" ", 1)[0] + "…"
+        sources.append({
+            "url": url, "title": title, "snippet": snippet,
+            **{k: result[k] for k in ("score", "published_date", "author") if k in result},
+        })
         out.append(
             f"{len(out) + 1}. **{title}**\n"
             f"   - **URL**: [{source}]({url})\n"
             f"   - **Snippet**: {snippet}"
         )
 
-    return "\n\n".join(out)
+    # Plain tool calls still return Markdown. ToolMessage.artifact keeps the URL
+    # list separate from untrusted titles and snippets for the reader.
+    return "\n\n".join(out), {"sources": sources, "skipped": skipped}
 
-@tool   
+
+@tool
 def scrape_url(url: str) -> str:
     """ 
     Scrape and extract clean readable content from URL.
@@ -64,7 +94,9 @@ def scrape_url(url: str) -> str:
 
         response.raise_for_status()
 
-        html = response.text
+        html = response.text.lstrip("\ufeff").strip()
+        if not html:
+            return ""
 
         #---------------------------------------------------
         # Strategy 1 -> trafilatura (Best for articles/blogs)
@@ -76,7 +108,7 @@ def scrape_url(url: str) -> str:
             include_tables=False
         )
 
-        if extracted and len(extracted.strip()) > 200:
+        if extracted and len(extracted.strip()) >= MIN_ARTICLE_CHARS:
             cleaned = re.sub(r'\s+', ' ', extracted)
             return cleaned[:5000]
 
@@ -84,6 +116,12 @@ def scrape_url(url: str) -> str:
         #---------------------------------------------------
         # Strategy 2 -> readability
         #---------------------------------------------------
+
+        # Readability logs a traceback for empty documents, including comments
+        # or a doctype alone. Reuse this parse for the full-page fallback.
+        page = BeautifulSoup(html, "html.parser")
+        if not page.get_text(strip=True):
+            return ""
 
         doc = Document(html)
         clean_html = doc.summary()
@@ -103,7 +141,7 @@ def scrape_url(url: str) -> str:
 
         text = soup.get_text(separator=" ", strip=True)
 
-        if text and len(text.strip()) > 200:
+        if text and len(text.strip()) >= MIN_ARTICLE_CHARS:
             cleaned = re.sub(r'\s+', ' ', text)
             return cleaned[:5000]
 
@@ -112,9 +150,7 @@ def scrape_url(url: str) -> str:
         # Strategy 3 -> fallback full page extraction
         #---------------------------------------------------
         
-        soup = BeautifulSoup(html, "html.parser")
-
-        for tag in soup([
+        for tag in page([
             "script",
             "style",
             "nav",
@@ -125,7 +161,7 @@ def scrape_url(url: str) -> str:
         ]):
             tag.decompose()
 
-        text = soup.get_text(separator=" ", strip=True)
+        text = page.get_text(separator=" ", strip=True)
 
         cleaned = re.sub(r'\s+', ' ', text)
 
@@ -137,9 +173,10 @@ def scrape_url(url: str) -> str:
     except requests.exceptions.Timeout:
         return "Request timed out while scraping the URL."
 
-    except requests.exceptions.HTTPError as e:
-        return f"HTTP error occurred: {str(e)}"
-    
-    except Exception as e:
-        return f"Could not scrape URL: {str(e)}"
-    
+    except requests.exceptions.HTTPError as error:
+        status = getattr(error.response, "status_code", None)
+        return f"HTTP error {status}" if isinstance(status, int) else "HTTP error"
+    except requests.exceptions.RequestException:
+        return "Could not scrape URL due to a network or URL error."
+    except Exception:
+        return "Could not scrape URL due to an extraction error."
